@@ -1,0 +1,412 @@
+#!/bin/sh
+
+# Regression tests for `install.sh`.
+#
+# Runs the installer against local fixture archives by putting fake `curl`,
+# `uname` and `ldd` commands first in `PATH`. No network access is needed.
+#
+# Usage:
+#   script/test_install                 # as the current user
+#   sudo script/test_install            # as root: verifies archive ownership
+#                                       # is not restored on the installed file
+#   TEST_OS=darwin script/test_install  # simulate the macOS code path
+#   TEST_TAR=bsdtar script/test_install # extract with bsdtar (macOS default)
+
+set -eu
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+INSTALLER="${TEST_INSTALLER:-$REPO_ROOT/install.sh}"
+TEST_OS="${TEST_OS:-$(uname -s | tr '[:upper:]' '[:lower:]')}"
+TEST_TAR="${TEST_TAR:-}"
+WORK="$(mktemp -d)"
+FAILURES=0
+PASSES=0
+
+trap 'rm -rf "$WORK"' EXIT INT TERM
+
+case "$TEST_OS" in
+  linux) ARCHIVE_NAME="x86_64-unknown-linux-gnu.tar.gz" ;;
+  darwin) ARCHIVE_NAME="x86_64-apple-darwin.tar.gz" ;;
+  *) echo "Unsupported TEST_OS: $TEST_OS" >&2; exit 1 ;;
+esac
+
+if tar --version 2>/dev/null | grep -q "GNU tar"; then
+  HOST_TAR_IS_GNU=true
+else
+  HOST_TAR_IS_GNU=false
+fi
+
+file_owner_and_mode() {
+  if stat -c '%u %a' "$1" >/dev/null 2>&1; then
+    stat -c '%u %a' "$1"
+  else
+    stat -f '%u %Lp' "$1"
+  fi
+}
+
+# -- Fake commands ----------------------------------------------------------
+
+SHIMS="$WORK/shims"
+mkdir "$SHIMS"
+
+cat > "$SHIMS/curl" <<'EOF'
+#!/bin/sh
+# Serves files from $TEST_FIXTURES by URL basename; fails like `curl -f` when
+# the fixture is missing.
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift ;;
+    http://* | https://*) url="$1" ;;
+  esac
+  shift
+done
+src="$TEST_FIXTURES/$(basename "$url")"
+[ -f "$src" ] || exit 22
+cp "$src" "$out"
+EOF
+
+cat > "$SHIMS/uname" <<EOF
+#!/bin/sh
+case "\$1" in
+  -s) [ "$TEST_OS" = darwin ] && echo Darwin || echo Linux ;;
+  -m) echo x86_64 ;;
+  *) echo "$TEST_OS" ;;
+esac
+EOF
+
+cat > "$SHIMS/ldd" <<'EOF'
+#!/bin/sh
+echo "ldd (GNU libc) 2.39"
+EOF
+
+if [ -n "$TEST_TAR" ]; then
+  TEST_TAR_PATH="$(command -v "$TEST_TAR")"
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$TEST_TAR_PATH" > "$SHIMS/tar"
+fi
+
+chmod +x "$SHIMS"/*
+
+# -- Fixtures ---------------------------------------------------------------
+
+# Creates an archive at $1 from the folder $2. Entries are recorded as owned
+# by UID/GID 1001 (the GitHub Actions Linux runner user) and world-writable,
+# the worst case the installer has to handle.
+make_archive() {
+  archive="$1"
+  stage="$2"
+  shift 2
+
+  if [ "$HOST_TAR_IS_GNU" = true ]; then
+    tar --owner=1001 --group=1001 --numeric-owner -czf "$archive" -C "$stage" "$@"
+  else
+    tar --uid 1001 --gid 1001 -czf "$archive" -C "$stage" "$@"
+  fi
+}
+
+new_stage() {
+  stage="$WORK/stage-$1"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  echo "$stage"
+}
+
+write_fake_binary() {
+  printf '#!/bin/sh\necho "%s"\n' "$2" > "$1"
+  chmod 0777 "$1"
+}
+
+# Creates a fixture folder with an archive and a matching SHA256SUMS.
+# The archive contents are created by the function named in $2.
+new_fixture() {
+  fixture="$WORK/fixture-$1"
+  rm -rf "$fixture"
+  mkdir -p "$fixture"
+  "$2" "$fixture/$ARCHIVE_NAME"
+  (
+    cd "$fixture"
+    if command -v sha256sum >/dev/null; then
+      sha256sum "$ARCHIVE_NAME"
+    else
+      shasum -a 256 "$ARCHIVE_NAME"
+    fi
+  ) > "$fixture/SHA256SUMS"
+  echo "$fixture"
+}
+
+archive_valid() {
+  stage="$(new_stage valid)"
+  write_fake_binary "$stage/appsignal-cli" "new-version"
+  make_archive "$1" "$stage" appsignal-cli
+}
+
+archive_dot_slash() {
+  stage="$(new_stage dot-slash)"
+  write_fake_binary "$stage/appsignal-cli" "new-version"
+  make_archive "$1" "$stage" ./appsignal-cli
+}
+
+archive_extra_file() {
+  stage="$(new_stage extra)"
+  write_fake_binary "$stage/appsignal-cli" "new-version"
+  echo "surprise" > "$stage/README"
+  make_archive "$1" "$stage" appsignal-cli README
+}
+
+archive_wrong_name() {
+  stage="$(new_stage wrong-name)"
+  write_fake_binary "$stage/other-binary" "new-version"
+  make_archive "$1" "$stage" other-binary
+}
+
+archive_symlink() {
+  stage="$(new_stage symlink)"
+  ln -s /bin/sh "$stage/appsignal-cli"
+  make_archive "$1" "$stage" appsignal-cli
+}
+
+archive_directory() {
+  stage="$(new_stage directory)"
+  mkdir "$stage/appsignal-cli"
+  write_fake_binary "$stage/appsignal-cli/appsignal-cli" "new-version"
+  make_archive "$1" "$stage" appsignal-cli
+}
+
+archive_path_traversal() {
+  stage="$(new_stage traversal)"
+  mkdir "$stage/sub"
+  write_fake_binary "$stage/appsignal-cli" "new-version"
+  # -P keeps the leading `../` in the member name.
+  if [ "$HOST_TAR_IS_GNU" = true ]; then
+    tar -P --owner=1001 --group=1001 --numeric-owner -czf "$1" -C "$stage/sub" ../appsignal-cli
+  else
+    tar -P --uid 1001 --gid 1001 -czf "$1" -C "$stage/sub" ../appsignal-cli
+  fi
+}
+
+archive_not_gzip() {
+  echo "this is not a tar archive" > "$1"
+}
+
+archive_empty() {
+  stage="$(new_stage empty)"
+  tar -czf "$1" -C "$stage" -T /dev/null
+}
+
+# -- Runner -----------------------------------------------------------------
+
+# Runs the installer with fixtures from $1 into install folder $2.
+run_installer() {
+  TEST_FIXTURES="$1" \
+    PATH="$SHIMS:$PATH" \
+    APPSIGNAL_RUN_INSTALL_FOLDER="$2" \
+    sh "$INSTALLER" > "$WORK/installer.log" 2>&1
+}
+
+pass() {
+  PASSES=$((PASSES + 1))
+  echo "ok - $1"
+}
+
+fail_test() {
+  FAILURES=$((FAILURES + 1))
+  echo "not ok - $1: $2"
+  sed 's/^/    | /' "$WORK/installer.log" 2>/dev/null || true
+}
+
+new_install_folder() {
+  folder="$WORK/install $1"
+  rm -rf "$folder"
+  mkdir -p "$folder"
+  echo "$folder"
+}
+
+leftover_temp_files() {
+  find "$1" -name '.appsignal-cli.*' | grep -q .
+}
+
+assert_installed() {
+  name="$1"
+  folder="$2"
+  binary="$folder/appsignal-cli"
+
+  if [ -L "$binary" ] || [ ! -f "$binary" ]; then
+    fail_test "$name" "installed binary is not a regular file"
+    return
+  fi
+
+  expected="$(id -u) 755"
+  actual="$(file_owner_and_mode "$binary")"
+  if [ "$actual" != "$expected" ]; then
+    fail_test "$name" "expected owner/mode '$expected', got '$actual'"
+    return
+  fi
+
+  if [ "$("$binary")" != "new-version" ]; then
+    fail_test "$name" "installed binary has unexpected contents"
+    return
+  fi
+
+  if leftover_temp_files "$folder"; then
+    fail_test "$name" "temporary files left in install folder"
+    return
+  fi
+
+  pass "$name"
+}
+
+# Asserts the installer failed and left the existing binary untouched.
+assert_rejected() {
+  name="$1"
+  folder="$2"
+  status="$3"
+
+  if [ "$status" -eq 0 ]; then
+    fail_test "$name" "installer succeeded, expected failure"
+    return
+  fi
+
+  if [ "$("$folder/appsignal-cli")" != "old-version" ]; then
+    fail_test "$name" "existing binary was modified"
+    return
+  fi
+
+  if [ -e "$folder/README" ] || [ -e "$folder/other-binary" ]; then
+    fail_test "$name" "unexpected files written to install folder"
+    return
+  fi
+
+  if leftover_temp_files "$folder"; then
+    fail_test "$name" "temporary files left in install folder"
+    return
+  fi
+
+  pass "$name"
+}
+
+install_old_binary() {
+  write_fake_binary "$1/appsignal-cli" "old-version"
+  chmod 0700 "$1/appsignal-cli"
+}
+
+# -- Tests ------------------------------------------------------------------
+
+echo "# install.sh tests (os=$TEST_OS, tar=${TEST_TAR:-tar}, uid=$(id -u))"
+
+VALID_FIXTURE="$(new_fixture valid archive_valid)"
+
+# Fresh install into a custom folder with a space in its path.
+folder="$(new_install_folder fresh)"
+if run_installer "$VALID_FIXTURE" "$folder"; then
+  assert_installed "fresh install into custom folder" "$folder"
+else
+  fail_test "fresh install into custom folder" "installer failed"
+fi
+
+# Archive entries are owned by UID 1001 and world-writable. The installed
+# file must belong to the user running the installer and be mode 0755.
+folder="$(new_install_folder ownership)"
+if [ "$(id -u)" -eq 0 ]; then
+  # Prove the fixture exercises the bug: a plain root extraction restores
+  # the archive owner.
+  naive="$WORK/naive-extract"
+  mkdir -p "$naive"
+  tar -C "$naive" -xzf "$VALID_FIXTURE/$ARCHIVE_NAME"
+  naive_owner="$(file_owner_and_mode "$naive/appsignal-cli" | cut -d' ' -f1)"
+  if [ "$naive_owner" != "1001" ]; then
+    echo "# note: plain root extraction gave owner $naive_owner, not 1001"
+  fi
+else
+  echo "# note: not running as root; run with sudo to cover root extraction"
+fi
+if run_installer "$VALID_FIXTURE" "$folder"; then
+  assert_installed "ignores archive ownership and mode" "$folder"
+else
+  fail_test "ignores archive ownership and mode" "installer failed"
+fi
+
+# Upgrade: replaces an existing binary with different mode and contents.
+folder="$(new_install_folder upgrade)"
+install_old_binary "$folder"
+if run_installer "$VALID_FIXTURE" "$folder"; then
+  assert_installed "replaces existing binary" "$folder"
+else
+  fail_test "replaces existing binary" "installer failed"
+fi
+
+# Upgrade over a symlink replaces the link, not its target.
+folder="$(new_install_folder symlink-upgrade)"
+link_target="$WORK/symlink-target"
+write_fake_binary "$link_target" "old-version"
+ln -s "$link_target" "$folder/appsignal-cli"
+if run_installer "$VALID_FIXTURE" "$folder" && [ "$("$link_target")" = "old-version" ]; then
+  assert_installed "replaces existing symlink without following it" "$folder"
+else
+  fail_test "replaces existing symlink without following it" "installer failed or wrote through the symlink"
+fi
+
+# Archives made with `tar -C dir ./appsignal-cli` are accepted too.
+folder="$(new_install_folder dot-slash)"
+if run_installer "$(new_fixture dot-slash archive_dot_slash)" "$folder"; then
+  assert_installed "accepts ./appsignal-cli entry" "$folder"
+else
+  fail_test "accepts ./appsignal-cli entry" "installer failed"
+fi
+
+# Malformed archives are rejected and leave the existing binary in place.
+for kind in extra_file wrong_name symlink directory path_traversal not_gzip empty; do
+  folder="$(new_install_folder "malformed-$kind")"
+  install_old_binary "$folder"
+  status=0
+  run_installer "$(new_fixture "$kind" "archive_$kind")" "$folder" || status=$?
+
+  # BusyBox tar strips a leading `../` both when listing and extracting, so
+  # the entry is read as `appsignal-cli` and stays inside the installer's
+  # private extract folder. That is safe, so accept a correct install there.
+  if [ "$kind" = path_traversal ] && [ "$status" -eq 0 ] &&
+    grep -q "removing leading '../'" "$WORK/installer.log"; then
+    assert_installed "normalizes path traversal entry (busybox tar)" "$folder"
+    continue
+  fi
+
+  assert_rejected "rejects malformed archive: $kind" "$folder" "$status"
+done
+
+# Checksum mismatch: the manifest does not match the downloaded archive.
+folder="$(new_install_folder checksum)"
+install_old_binary "$folder"
+fixture="$(new_fixture checksum archive_valid)"
+printf '%s  %s\n' \
+  "0000000000000000000000000000000000000000000000000000000000000000" \
+  "$ARCHIVE_NAME" > "$fixture/SHA256SUMS"
+status=0
+run_installer "$fixture" "$folder" || status=$?
+if grep -q "Checksum verification failed" "$WORK/installer.log"; then
+  assert_rejected "rejects checksum mismatch" "$folder" "$status"
+else
+  fail_test "rejects checksum mismatch" "missing checksum failure message"
+fi
+
+# Checksum missing from the manifest.
+folder="$(new_install_folder checksum-missing)"
+install_old_binary "$folder"
+fixture="$(new_fixture checksum-missing archive_valid)"
+printf '%s  %s\n' \
+  "0000000000000000000000000000000000000000000000000000000000000000" \
+  "some-other-target.tar.gz" > "$fixture/SHA256SUMS"
+status=0
+run_installer "$fixture" "$folder" || status=$?
+assert_rejected "rejects archive missing from checksum manifest" "$folder" "$status"
+
+# Missing install folder fails with a clear message.
+status=0
+run_installer "$VALID_FIXTURE" "$WORK/does-not-exist" || status=$?
+if [ "$status" -ne 0 ] && grep -q "does not exist" "$WORK/installer.log"; then
+  pass "fails when install folder is missing"
+else
+  fail_test "fails when install folder is missing" "unexpected status $status"
+fi
+
+echo "# $PASSES passed, $FAILURES failed"
+[ "$FAILURES" -eq 0 ]
