@@ -335,7 +335,193 @@ pub async fn refresh_access_token(
     })
 }
 
-async fn wait_for_loopback_callback(redirect_uri: &str) -> Result<String> {
+/// How long to wait for the browser to deliver the OAuth callback.
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a single connection to the loopback listener may take to send its
+/// request.
+const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum size of the request line and headers of a callback request.
+const MAX_CALLBACK_REQUEST_BYTES: usize = 8 * 1024;
+
+/// The result of one request to the loopback listener.
+enum CallbackRequest {
+    /// Not a callback for this login attempt (wrong path, missing or wrong
+    /// `state`, malformed request). Keep waiting for the real one.
+    Ignored,
+    /// The authorization server's answer for this login attempt: an
+    /// authorization code or an error.
+    Completed(Result<String>),
+}
+
+/// Decide whether a request to the loopback listener completes the login.
+///
+/// Only a request to the redirect URI path with the expected `state` ends the
+/// flow. Anything else is ignored, so stray or malicious local requests (a
+/// browser preconnect, a port scanner, a guess at the callback) cannot abort
+/// the login.
+fn classify_callback(
+    callback_url: &str,
+    redirect_uri: &str,
+    expected_state: &str,
+) -> CallbackRequest {
+    let (Ok(url), Ok(expected_url)) =
+        (url::Url::parse(callback_url), url::Url::parse(redirect_uri))
+    else {
+        return CallbackRequest::Ignored;
+    };
+
+    if url.path() != expected_url.path() {
+        return CallbackRequest::Ignored;
+    }
+
+    let state_matches = url
+        .query_pairs()
+        .any(|(key, value)| key == "state" && value == expected_state);
+    if !state_matches {
+        return CallbackRequest::Ignored;
+    }
+
+    CallbackRequest::Completed(parse_callback_url(
+        callback_url,
+        redirect_uri,
+        expected_state,
+    ))
+}
+
+/// Read the request line and headers, up to `MAX_CALLBACK_REQUEST_BYTES`.
+async fn read_request_head<S: AsyncReadExt + Unpin>(stream: &mut S) -> Option<String> {
+    let mut request = Vec::new();
+    let mut buffer = [0_u8; 1024];
+
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        let bytes_read = stream.read(&mut buffer).await.ok()?;
+        if bytes_read == 0 {
+            break;
+        }
+        request.extend_from_slice(&buffer[..bytes_read]);
+        if request.len() > MAX_CALLBACK_REQUEST_BYTES {
+            return None;
+        }
+    }
+
+    String::from_utf8(request).ok()
+}
+
+async fn respond<S: AsyncWriteExt + Unpin>(stream: &mut S, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status,
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+/// Handle one connection to the loopback listener. Returns the login result
+/// if this request completes the login, `None` if it should be ignored.
+async fn handle_callback_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    mut stream: S,
+    redirect_url: &url::Url,
+    expected_state: &str,
+) -> Option<Result<String>> {
+    let Ok(Some(request)) = timeout(CALLBACK_READ_TIMEOUT, read_request_head(&mut stream)).await
+    else {
+        respond(&mut stream, "400 Bad Request", "Invalid request.").await;
+        return None;
+    };
+
+    let mut request_line = request
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace();
+    let (Some("GET"), Some(target)) = (request_line.next(), request_line.next()) else {
+        respond(&mut stream, "400 Bad Request", "Invalid request.").await;
+        return None;
+    };
+    if !target.starts_with('/') {
+        respond(&mut stream, "400 Bad Request", "Invalid request.").await;
+        return None;
+    }
+
+    let mut callback_url = redirect_url.clone();
+    callback_url.set_query(None);
+    let callback_url = format!("{}{}", callback_url.origin().ascii_serialization(), target);
+    let redirect_uri = redirect_url.as_str();
+
+    match classify_callback(&callback_url, redirect_uri, expected_state) {
+        CallbackRequest::Ignored => {
+            respond(
+                &mut stream,
+                "400 Bad Request",
+                "This is not a valid callback for the current appsignal-cli login.",
+            )
+            .await;
+            None
+        }
+        CallbackRequest::Completed(Ok(code)) => {
+            respond(
+                &mut stream,
+                "200 OK",
+                "Authentication complete. You can return to the terminal.",
+            )
+            .await;
+            Some(Ok(code))
+        }
+        CallbackRequest::Completed(Err(error)) => {
+            respond(
+                &mut stream,
+                "200 OK",
+                "Authentication failed. Return to the terminal for details.",
+            )
+            .await;
+            Some(Err(error))
+        }
+    }
+}
+
+/// Accept connections until one delivers the callback for this login, or
+/// `deadline` passes. Each connection is handled concurrently with its own
+/// read timeout, so an idle or slow connection cannot block the real
+/// callback.
+async fn accept_callback(
+    listener: TcpListener,
+    redirect_uri: &str,
+    expected_state: &str,
+    deadline: Duration,
+) -> Result<String> {
+    let redirect_url = url::Url::parse(redirect_uri)
+        .with_context(|| CliError::msg("Invalid OAuth redirect URI configured"))?;
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<Result<String>>(1);
+
+    let wait = async {
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, _) = accepted.context(CliError::OAuthLocal)?;
+                    let sender = sender.clone();
+                    let redirect_url = redirect_url.clone();
+                    let expected_state = expected_state.to_string();
+                    tokio::spawn(async move {
+                        if let Some(result) =
+                            handle_callback_connection(stream, &redirect_url, &expected_state).await
+                        {
+                            let _ = sender.send(result).await;
+                        }
+                    });
+                }
+                Some(result) = receiver.recv() => return result,
+            }
+        }
+    };
+
+    timeout(deadline, wait)
+        .await
+        .context(CliError::OAuthLocal)?
+}
+
+async fn wait_for_loopback_callback(redirect_uri: &str, expected_state: &str) -> Result<String> {
     let redirect_url = url::Url::parse(redirect_uri)
         .with_context(|| CliError::msg("Invalid OAuth redirect URI configured"))?;
     let port = redirect_url.port_or_known_default().context(CliError::msg(
@@ -347,49 +533,7 @@ async fn wait_for_loopback_callback(redirect_uri: &str) -> Result<String> {
 
     crate::status!("Waiting for OAuth callback on {} ...", redirect_uri);
 
-    let (mut stream, _) = timeout(Duration::from_secs(300), listener.accept())
-        .await
-        .context(CliError::OAuthLocal)??;
-
-    let mut buffer = [0_u8; 8192];
-    let bytes_read = stream
-        .read(&mut buffer)
-        .await
-        .context(CliError::OAuthLocal)?;
-
-    let request = std::str::from_utf8(&buffer[..bytes_read]).context(CliError::OAuthLocal)?;
-    let request_target = request
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .context(CliError::OAuthLocal)?;
-
-    let host = redirect_url.host_str().context(CliError::msg(
-        "Loopback OAuth redirect URI must include a host",
-    ))?;
-    let authority = match redirect_url.port() {
-        Some(port) => format!("{}:{}", host, port),
-        None => host.to_string(),
-    };
-    let callback_url = format!(
-        "{}://{}{}",
-        redirect_url.scheme(),
-        authority,
-        request_target
-    );
-
-    let response_body = "Authentication complete. You can return to the terminal.";
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        response_body.len(),
-        response_body
-    );
-    stream
-        .write_all(response.as_bytes())
-        .await
-        .context(CliError::OAuthLocal)?;
-
-    Ok(callback_url)
+    accept_callback(listener, redirect_uri, expected_state, CALLBACK_TIMEOUT).await
 }
 
 /// Run the full OAuth PKCE authorization flow.
@@ -421,10 +565,9 @@ pub async fn perform_oauth_flow(
         crate::status!("  {}", authorize_url);
     }
 
-    let callback_url = wait_for_loopback_callback(&config.redirect_uri).await?;
-
-    // Step 4: Parse the callback URL and extract the authorization code
-    let code = parse_callback_url(&callback_url, &config.redirect_uri, &state)?;
+    // Step 3 and 4: Wait for the callback with the expected state and take
+    // the authorization code from it.
+    let code = wait_for_loopback_callback(&config.redirect_uri, &state).await?;
 
     // Step 5: Exchange the code for tokens
     crate::status!("Exchanging authorization code for tokens...");
@@ -867,5 +1010,158 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(creds.access_token, "refreshed-token");
+    }
+
+    // -- loopback callback listener --
+
+    async fn bind_test_listener() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, format!("http://127.0.0.1:{}/callback", port))
+    }
+
+    fn port_of(redirect_uri: &str) -> u16 {
+        url::Url::parse(redirect_uri).unwrap().port().unwrap()
+    }
+
+    /// Send raw bytes to the listener and return the HTTP response.
+    async fn send_raw(port: u16, request: &[u8]) -> String {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream.write_all(request).await.unwrap();
+        let mut response = String::new();
+        let _ = timeout(Duration::from_secs(5), stream.read_to_string(&mut response)).await;
+        response
+    }
+
+    async fn send_get(port: u16, target: &str) -> String {
+        send_raw(
+            port,
+            format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", target).as_bytes(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_callback_listener_returns_code_for_valid_callback() {
+        let (listener, redirect_uri) = bind_test_listener().await;
+        let port = port_of(&redirect_uri);
+        let waiting = tokio::spawn(async move {
+            accept_callback(listener, &redirect_uri, "xyz", Duration::from_secs(5)).await
+        });
+
+        let response = send_get(port, "/callback?code=abc&state=xyz").await;
+
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(waiting.await.unwrap().unwrap(), "abc");
+    }
+
+    #[tokio::test]
+    async fn test_callback_listener_is_not_blocked_by_idle_connection() {
+        let (listener, redirect_uri) = bind_test_listener().await;
+        let port = port_of(&redirect_uri);
+        let waiting = tokio::spawn(async move {
+            accept_callback(listener, &redirect_uri, "xyz", Duration::from_secs(5)).await
+        });
+
+        // Like a browser preconnect: connect, send nothing, keep it open.
+        let _idle = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let response = send_get(port, "/callback?code=abc&state=xyz").await;
+
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(waiting.await.unwrap().unwrap(), "abc");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn test_callback_listener_ignores_invalid_requests() {
+        let (listener, redirect_uri) = bind_test_listener().await;
+        let port = port_of(&redirect_uri);
+        let waiting = tokio::spawn(async move {
+            accept_callback(listener, &redirect_uri, "xyz", Duration::from_secs(10)).await
+        });
+
+        for target in [
+            "/favicon.ico",
+            "/callback",
+            "/callback?code=abc",
+            "/callback?code=evil&state=wrong",
+            "/callback?error=access_denied&state=wrong",
+            "/other?code=abc&state=xyz",
+        ] {
+            let response = send_get(port, target).await;
+            assert!(
+                response.starts_with("HTTP/1.1 400"),
+                "{} should be rejected, got: {}",
+                target,
+                response
+            );
+        }
+        for raw in [
+            b"garbage\r\n\r\n".as_slice(),
+            b"POST /callback?code=abc&state=xyz HTTP/1.1\r\n\r\n".as_slice(),
+            b"\xff\xfe\r\n\r\n".as_slice(),
+        ] {
+            assert!(send_raw(port, raw).await.starts_with("HTTP/1.1 400"));
+        }
+
+        assert!(!waiting.is_finished());
+
+        let response = send_get(port, "/callback?code=real&state=xyz").await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(waiting.await.unwrap().unwrap(), "real");
+    }
+
+    #[tokio::test]
+    async fn test_callback_listener_rejects_oversized_request() {
+        let (listener, redirect_uri) = bind_test_listener().await;
+        let port = port_of(&redirect_uri);
+        let waiting = tokio::spawn(async move {
+            accept_callback(listener, &redirect_uri, "xyz", Duration::from_secs(10)).await
+        });
+
+        let mut oversized = b"GET /callback?code=abc&state=xyz HTTP/1.1\r\n".to_vec();
+        oversized.extend(std::iter::repeat_n(b'a', MAX_CALLBACK_REQUEST_BYTES + 1));
+        assert!(send_raw(port, &oversized).await.starts_with("HTTP/1.1 400"));
+        assert!(!waiting.is_finished());
+
+        send_get(port, "/callback?code=abc&state=xyz").await;
+        assert_eq!(waiting.await.unwrap().unwrap(), "abc");
+    }
+
+    #[tokio::test]
+    async fn test_callback_listener_reports_error_with_matching_state() {
+        let (listener, redirect_uri) = bind_test_listener().await;
+        let port = port_of(&redirect_uri);
+        let waiting = tokio::spawn(async move {
+            accept_callback(listener, &redirect_uri, "xyz", Duration::from_secs(5)).await
+        });
+
+        send_get(
+            port,
+            "/callback?error=access_denied&error_description=denied&state=xyz",
+        )
+        .await;
+
+        let err = waiting.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("access_denied"));
+    }
+
+    #[tokio::test]
+    async fn test_callback_listener_times_out() {
+        let (listener, redirect_uri) = bind_test_listener().await;
+        let port = port_of(&redirect_uri);
+        let waiting = tokio::spawn(async move {
+            accept_callback(listener, &redirect_uri, "xyz", Duration::from_millis(300)).await
+        });
+
+        send_get(port, "/callback?code=abc&state=wrong").await;
+
+        assert!(waiting.await.unwrap().is_err());
     }
 }
