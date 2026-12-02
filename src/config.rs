@@ -250,6 +250,31 @@ impl PartialEq for Config {
     }
 }
 
+/// Require `https://`, so access tokens and credentials are never sent in
+/// cleartext. `http://` is only allowed for loopback hosts (`localhost`,
+/// `*.localhost`, `127.0.0.0/8` and `::1`), for local development.
+pub(crate) fn require_secure_url(url: &url::Url) -> Result<()> {
+    let is_loopback = match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            domain == "localhost" || domain.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback => Ok(()),
+        _ => Err(CliError::msg(format!(
+            "Insecure URL: {}. AppSignal endpoints must use `https://`; `http://` is only allowed for localhost.",
+            url
+        ))
+        .into()),
+    }
+}
+
 fn normalize_base_url(endpoint: &str) -> Result<String> {
     let mut url = url::Url::parse(endpoint)
         .with_context(|| CliError::msg(format!("Invalid endpoint URL: {}", endpoint)))?;
@@ -260,6 +285,8 @@ fn normalize_base_url(endpoint: &str) -> Result<String> {
             endpoint
         )));
     }
+
+    require_secure_url(&url)?;
 
     url.set_path("");
     url.set_query(None);
@@ -789,5 +816,59 @@ mod tests {
         assert!(err
             .to_string()
             .contains("must be a base URL without a path"));
+    }
+
+    #[test]
+    fn test_endpoint_rejects_cleartext_http() {
+        for endpoint in [
+            "http://appsignal.com",
+            "http://staging.lol",
+            "http://192.168.1.10:5005",
+            "http://localhost.evil.com",
+            "ftp://appsignal.com",
+        ] {
+            let config = Config {
+                endpoint: Some(endpoint.to_string()),
+                ..Config::default()
+            };
+            let err = config.endpoint_base_url().unwrap_err();
+            assert!(
+                err.to_string().contains("must use `https://`"),
+                "{} should be rejected",
+                endpoint
+            );
+            assert!(config.rest_endpoint_base_url().is_err());
+        }
+    }
+
+    #[test]
+    fn test_rest_endpoint_rejects_cleartext_http() {
+        let config = Config {
+            endpoint: Some("https://staging.lol".to_string()),
+            rest_endpoint: Some("http://public-api.lol".to_string()),
+            ..Config::default()
+        };
+        assert!(config.endpoint_base_url().is_ok());
+        assert!(config.rest_endpoint_base_url().is_err());
+    }
+
+    #[test]
+    fn test_endpoint_allows_http_for_loopback() {
+        for endpoint in [
+            "http://localhost:5005",
+            "http://eu.appsignal.localhost",
+            "http://127.0.0.1:8080",
+            "http://[::1]:5005",
+        ] {
+            let config = Config {
+                endpoint: Some(endpoint.to_string()),
+                ..Config::default()
+            };
+            assert!(
+                config.endpoint_base_url().is_ok(),
+                "{} should be allowed",
+                endpoint
+            );
+        }
     }
 }
