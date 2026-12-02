@@ -338,7 +338,7 @@ pub async fn show(
         .await?;
 
     let mut stdout = io::stdout();
-    let mut stderr = io::stderr();
+    let mut stderr = crate::output::SanitizingWriter::new(io::stderr());
     show_with_client(
         &client,
         &resolved_app_id,
