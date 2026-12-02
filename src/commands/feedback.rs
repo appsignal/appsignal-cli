@@ -1,7 +1,6 @@
 use std::io::{self, IsTerminal, Read, Write};
 
 use anyhow::{Context, Result};
-use reqwest::Client;
 use serde::Serialize;
 use serde_json::json;
 
@@ -148,7 +147,8 @@ async fn submit_feedback(
     email: Option<&str>,
 ) -> Result<()> {
     let feedback_url = feedback_url(endpoint.unwrap_or(DEFAULT_BASE_URL));
-    let mut request = with_appsignal_headers(Client::new().post(feedback_url));
+    let mut request =
+        with_appsignal_headers(crate::client_headers::http_client().post(feedback_url));
 
     if let Some(oauth) = config.oauth.as_ref() {
         request = request.bearer_auth(&oauth.access_token);

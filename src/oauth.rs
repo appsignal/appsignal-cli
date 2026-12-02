@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::Rng;
-use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -65,7 +64,7 @@ async fn discover_authorization_server_metadata(
         "{}/.well-known/oauth-authorization-server",
         base_url.trim_end_matches('/')
     );
-    let resp = with_appsignal_headers(Client::new().get(url))
+    let resp = with_appsignal_headers(crate::client_headers::http_client().get(url))
         .send()
         .await
         .context("Failed to fetch OAuth authorization server metadata")?;
@@ -85,16 +84,17 @@ async fn register_dynamic_client(
     registration_endpoint: &str,
     redirect_uri: &str,
 ) -> Result<String> {
-    let resp = with_appsignal_headers(Client::new().post(registration_endpoint))
-        .json(&json!({
-            "client_name": "appsignal-cli",
-            "redirect_uris": [redirect_uri],
-            "grant_types": ["authorization_code", "refresh_token"],
-            "token_endpoint_auth_method": "none"
-        }))
-        .send()
-        .await
-        .context("Failed to register OAuth client")?;
+    let resp =
+        with_appsignal_headers(crate::client_headers::http_client().post(registration_endpoint))
+            .json(&json!({
+                "client_name": "appsignal-cli",
+                "redirect_uris": [redirect_uri],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "token_endpoint_auth_method": "none"
+            }))
+            .send()
+            .await
+            .context("Failed to register OAuth client")?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -254,7 +254,7 @@ async fn exchange_code(
     code: &str,
     code_verifier: &str,
 ) -> Result<OAuthCredentials> {
-    let client = Client::new();
+    let client = crate::client_headers::http_client();
     let resp = with_appsignal_headers(client.post(&config.token_url))
         .form(&[
             ("grant_type", "authorization_code"),
@@ -302,7 +302,7 @@ pub async fn refresh_access_token(
     refresh_token: &str,
 ) -> Result<OAuthCredentials> {
     let config = OAuthConfig::new(base_url, client_id);
-    let client = Client::new();
+    let client = crate::client_headers::http_client();
 
     let resp = with_appsignal_headers(client.post(&config.token_url))
         .form(&[
