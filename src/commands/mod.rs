@@ -79,6 +79,96 @@ pub async fn refresh_oauth_if_needed(config: &mut Config, endpoint: Option<&str>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::OAuthCredentials;
+    use std::fs;
+    use tempfile::TempDir;
+
+    async fn mock_token_endpoint() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/oauth/token"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "refreshed-access",
+                    "refresh_token": "refreshed-refresh",
+                    "expires_in": 7200,
+                    "token_type": "Bearer"
+                })),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn expired_credentials() -> OAuthCredentials {
+        OAuthCredentials {
+            access_token: "expired-access".to_string(),
+            refresh_token: Some("old-refresh".to_string()),
+            expires_at: Some(0),
+        }
+    }
+
+    #[cfg(unix)]
+    fn file_mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[tokio::test]
+    async fn test_refresh_persists_private_global_credentials() {
+        let server = mock_token_endpoint().await;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "org = \"org\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let mut config = Config {
+            oauth: Some(expired_credentials()),
+            active_path: Some(path.clone()),
+            ..Config::default()
+        };
+        refresh_oauth_if_needed(&mut config, Some(&server.uri()))
+            .await
+            .unwrap();
+
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("refreshed-access"));
+        #[cfg(unix)]
+        assert_eq!(file_mode(&path), 0o600);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_keeps_project_tokens_out_of_project_file() {
+        let server = mock_token_endpoint().await;
+        let project = TempDir::new().unwrap();
+        let credentials = TempDir::new().unwrap();
+        let local_path = project.path().join(".appsignal.toml");
+        let credentials_path = credentials.path().join("project.toml");
+
+        let mut config = Config {
+            org: Some("project-org".to_string()),
+            oauth: Some(expired_credentials()),
+            active_path: Some(local_path.clone()),
+            credentials_path: Some(credentials_path.clone()),
+            ..Config::default()
+        };
+        refresh_oauth_if_needed(&mut config, Some(&server.uri()))
+            .await
+            .unwrap();
+
+        let project_file = fs::read_to_string(&local_path).unwrap();
+        assert!(project_file.contains("project-org"));
+        assert!(!project_file.contains("refreshed"));
+        let credentials_file = fs::read_to_string(&credentials_path).unwrap();
+        assert!(credentials_file.contains("refreshed-access"));
+        assert!(credentials_file.contains("refreshed-refresh"));
+        #[cfg(unix)]
+        assert_eq!(file_mode(&credentials_path), 0o600);
+    }
 
     #[test]
     fn test_resolve_org_explicit() {

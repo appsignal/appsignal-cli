@@ -70,6 +70,9 @@ pub async fn login(options: LoginOptions, format: Output) -> Result<()> {
     config.save()?;
 
     print_active_config_path(&config);
+    if let Some(path) = config.credentials_path() {
+        crate::status!("Saved project credentials to {}", path.display());
+    }
     crate::output::print_with(
         AuthActionResult {
             authenticated: true,
