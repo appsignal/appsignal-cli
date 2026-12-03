@@ -85,6 +85,7 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "libc",
  "open",
  "rand 0.8.6",
  "reqwest",

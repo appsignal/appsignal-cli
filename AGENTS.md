@@ -198,6 +198,13 @@ CLI uses that nearest local file as the only config for the project. Config
 reads and writes go to the active file, so project-specific auth, endpoint, and
 org settings stay isolated from the global config.
 
+OAuth tokens for a project config are **never** written to `.appsignal.toml`.
+They live in `~/.config/appsignal/credentials/project-<sha256 of the config
+path>.toml`. Legacy `.appsignal.toml` files with an `[oauth]` table are migrated
+on load. All config and credential files are written through
+`write_private_file` in `config.rs` (temp file created 0600, then renamed), so
+never write config files with `fs::write`.
+
 ## OAuth
 
 The CLI uses the **OAuth 2.0 Authorization Code flow with PKCE** for browser-based
