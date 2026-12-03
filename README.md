@@ -48,7 +48,16 @@ curl -sSL https://github.com/appsignal/appsignal-cli/releases/latest/download/in
 
 The installer needs super-user privileges because it installs the binary on your
 system path. It verifies the downloaded archive against the `SHA256SUMS`
-manifest published with each release before extracting it.
+manifest published with each release, checks that the archive contains only the
+`appsignal-cli` executable, and installs it with mode `0755`, owned by the user
+running the installer.
+
+To install without `sudo`, set `APPSIGNAL_RUN_INSTALL_FOLDER` to a folder on
+your `PATH` that you can write to:
+
+```sh
+curl -sSL https://github.com/appsignal/appsignal-cli/releases/latest/download/install.sh | APPSIGNAL_RUN_INSTALL_FOLDER="$HOME/.local/bin" sh
+```
 
 `appsignal-cli` is supported for Linux and macOS, in the x86_64 (Intel) and arm64
 (Apple Silicon) architectures. Linux distributions based on musl, such as

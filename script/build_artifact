@@ -11,7 +11,27 @@ echo "Building for '$TARGET'..."
 echo
 
 cross build --release --target "$TARGET"
-tar -czvf "release/$TARGET.tar.gz" -C "target/$TARGET/release" appsignal-cli
 
-echo "Done! Built release at 'release/$TARGET.tar.gz'."
+BINARY_DIR="target/$TARGET/release"
+ARCHIVE="release/$TARGET.tar.gz"
+
+# Normalize the archive metadata so it does not record the CI runner's user
+# and group IDs, or any write bits beyond the owner's. Installers must not
+# rely on this, but it keeps the published archives safe to extract as root
+# with older installers or by hand.
+chmod 0755 "$BINARY_DIR/appsignal-cli"
+
+if tar --version 2>/dev/null | grep -q "GNU tar"; then
+  tar --owner=0 --group=0 --numeric-owner --mode=0755 \
+    -czvf "$ARCHIVE" -C "$BINARY_DIR" appsignal-cli
+else
+  # bsdtar (macOS)
+  tar --uid 0 --gid 0 --uname root --gname wheel \
+    -czvf "$ARCHIVE" -C "$BINARY_DIR" appsignal-cli
+fi
+
+echo "Archive contents:"
+tar -tvzf "$ARCHIVE"
+
+echo "Done! Built release at '$ARCHIVE'."
 echo

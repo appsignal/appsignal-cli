@@ -159,6 +159,48 @@ fi
 
 echo "Verified SHA256 checksum for $ARCHIVE_NAME."
 
-tar -C "$INSTALL_FOLDER" -xzf "$TMP_DIR/$ARCHIVE_NAME"
+# The archive must contain exactly one entry: the `appsignal-cli` executable.
+# Anything else (extra files, directories, paths with separators) is rejected
+# before extraction.
+ENTRIES="$(tar -tzf "$TMP_DIR/$ARCHIVE_NAME" 2>/dev/null)" ||
+  fail "Could not read the contents of $ARCHIVE_NAME"
+
+case "$ENTRIES" in
+  "appsignal-cli" | "./appsignal-cli") ;;
+  *) fail "Unexpected contents in $ARCHIVE_NAME; expected only \`appsignal-cli\`" ;;
+esac
+
+# Extract into a private temporary folder, never directly into the install
+# folder. When this script runs as root, `tar` restores the owner recorded in
+# the archive, so the extracted file is only used as a byte source.
+EXTRACT_DIR="$TMP_DIR/extract"
+mkdir "$EXTRACT_DIR"
+tar -C "$EXTRACT_DIR" -xzf "$TMP_DIR/$ARCHIVE_NAME" ||
+  fail "Could not extract $ARCHIVE_NAME"
+
+EXTRACTED_BINARY="$EXTRACT_DIR/appsignal-cli"
+
+if [ -L "$EXTRACTED_BINARY" ] || [ ! -f "$EXTRACTED_BINARY" ]; then
+  fail "Unexpected contents in $ARCHIVE_NAME; \`appsignal-cli\` is not a regular file"
+fi
+
+if [ ! -d "$INSTALL_FOLDER" ]; then
+  fail "Install folder \`$INSTALL_FOLDER\` does not exist"
+fi
+
+# Write a new file in the install folder. It is created by the current
+# (effective) user, so its owner never comes from the archive. Then set the
+# mode explicitly and atomically move it over any existing binary.
+TMP_BINARY="$(mktemp "$INSTALL_FOLDER/.appsignal-cli.XXXXXX" 2>/dev/null)" ||
+  fail "Cannot write to \`$INSTALL_FOLDER\`. Run this script with \`sudo\` or set \`APPSIGNAL_RUN_INSTALL_FOLDER\` to a folder you can write to."
+
+cleanup() {
+  rm -f "$TMP_BINARY"
+  rm -rf "$TMP_DIR"
+}
+
+cat "$EXTRACTED_BINARY" > "$TMP_BINARY"
+chmod 0755 "$TMP_BINARY"
+mv -f "$TMP_BINARY" "$INSTALL_FOLDER/appsignal-cli"
 
 echo "Done! Installed \`appsignal-cli\` binary at \`$INSTALL_FOLDER/appsignal-cli\`."

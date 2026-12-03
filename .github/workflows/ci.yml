@@ -56,3 +56,21 @@ jobs:
     secrets:
       DOCKERHUB_USERNAME: ${{secrets.PUBLISH_DOCKERHUB_USERNAME}}
       DOCKERHUB_TOKEN: ${{secrets.PUBLISH_DOCKERHUB_TOKEN}}
+
+  installer:
+    name: "Installer tests (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run installer tests as the current user
+        run: script/test_install
+      # Running as root covers the case where `tar` restores the archive
+      # owner, which is how the README tells people to install.
+      - name: Run installer tests as root
+        run: sudo script/test_install
