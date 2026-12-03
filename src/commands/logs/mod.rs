@@ -261,10 +261,13 @@ async fn fetch_all_pages(
         );
 
         let batch_len = batch.len();
+        let next_cursor = batch.last().map(|l| l.timestamp.clone());
+        let mut new_lines = 0;
 
         for line in batch {
             if seen_ids.insert(line.id.clone()) {
                 all_lines.push(line);
+                new_lines += 1;
             }
         }
 
@@ -281,11 +284,22 @@ async fn fetch_all_pages(
         }
 
         // Use the last line's timestamp as the new start boundary
-        let last_timestamp = all_lines
-            .last()
-            .map(|l| l.timestamp.clone())
-            .context("Unexpected empty result after pagination")?;
-        current_cursor = Some(last_timestamp);
+        let next_cursor = next_cursor.context("Unexpected empty result after pagination")?;
+
+        // The cursor is a timestamp, so it cannot move past a full page of
+        // lines that share one timestamp. Requesting again would return the
+        // same page forever.
+        if new_lines == 0 || current_cursor.as_deref() == Some(next_cursor.as_str()) {
+            crate::status!(
+                "Warning: stopped paging at {}: more than {} log lines share this timestamp, \
+                 so the results may be incomplete. Narrow the time range or query to see them all.",
+                next_cursor,
+                page_limit
+            );
+            break;
+        }
+
+        current_cursor = Some(next_cursor);
     }
 
     Ok(all_lines)
@@ -866,5 +880,96 @@ mod tests {
         // Verify no duplicate IDs
         let ids: HashSet<String> = lines.iter().map(|l| l.id.clone()).collect();
         assert_eq!(ids.len(), 115);
+    }
+
+    async fn mount_log_sources(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(graphql_log_sources_response(vec![
+                    log_source_json("src-1", "Application"),
+                ])),
+            )
+            .mount(server)
+            .await;
+    }
+
+    async fn fetch_all_pages_with_deadline(server: &MockServer) -> Vec<LogLine> {
+        let client = AppSignalClient::with_endpoint("tok", &format!("{}/graphql", server.uri()));
+        let (source_ids, source_names) =
+            resolve_search_sources(&client, "app1", None).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_all_pages(&client, "app1", None, None, &source_ids, "", &source_names),
+        )
+        .await
+        .expect("pagination did not terminate")
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_fetch_all_pages_stops_when_full_page_repeats() {
+        // The server keeps returning the same full page: all lines share one
+        // timestamp, so the cursor can never move past them.
+        let call_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let call_count_clone = call_count.clone();
+        let server = MockServer::start().await;
+        mount_log_sources(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/logs/lines"))
+            .respond_with(move |_req: &Request| {
+                call_count_clone.fetch_add(1, Ordering::SeqCst);
+                let lines: Vec<serde_json::Value> = (0..100)
+                    .map(|i| {
+                        rest_log_line_json(
+                            &format!("same-{}", i),
+                            "2025-06-01T12:00:00Z",
+                            "INFO",
+                            "msg",
+                        )
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(lines)
+            })
+            .mount(&server)
+            .await;
+
+        let lines = fetch_all_pages_with_deadline(&server).await;
+
+        assert_eq!(lines.len(), 100);
+        assert_eq!(call_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_all_pages_stops_when_cursor_does_not_advance() {
+        // Every page has new IDs but the same last timestamp, so the next
+        // request would use the same cursor again.
+        let call_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let call_count_clone = call_count.clone();
+        let server = MockServer::start().await;
+        mount_log_sources(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/logs/lines"))
+            .respond_with(move |_req: &Request| {
+                let call = call_count_clone.fetch_add(1, Ordering::SeqCst);
+                let lines: Vec<serde_json::Value> = (0..100)
+                    .map(|i| {
+                        rest_log_line_json(
+                            &format!("call{}-{}", call, i),
+                            "2025-06-01T12:00:00Z",
+                            "INFO",
+                            "msg",
+                        )
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(lines)
+            })
+            .mount(&server)
+            .await;
+
+        let lines = fetch_all_pages_with_deadline(&server).await;
+
+        assert_eq!(call_count.load(Ordering::SeqCst), 2);
+        assert_eq!(lines.len(), 200);
     }
 }
