@@ -418,7 +418,7 @@ async fn resolve_log_view(
 
 fn print_log_line(line: &LogLine, format: Output) -> Result<()> {
     let stdout = io::stdout();
-    let mut w = stdout.lock();
+    let mut w = output::SanitizingWriter::new(stdout.lock());
     match format {
         Output::Human => render_log_line_human(&mut w, line)?,
         Output::Json => output::json_line(&mut w, line)?,

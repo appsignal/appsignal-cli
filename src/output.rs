@@ -62,7 +62,16 @@ pub fn print<T: Render>(value: &T, format: Output) -> Result<()> {
     write(value, format, &mut w)
 }
 
-fn write<T: Render>(value: &T, format: Output, mut w: &mut dyn Write) -> Result<()> {
+fn write<T: Render>(value: &T, format: Output, w: &mut dyn Write) -> Result<()> {
+    let mut sanitized = SanitizingWriter::new(w);
+    write_unsanitized(value, format, &mut sanitized)?;
+    sanitized.flush()?;
+    Ok(())
+}
+
+/// Write without escaping terminal control characters. Only for output that
+/// contains no server-supplied data and needs its own escape sequences.
+fn write_unsanitized<T: Render>(value: &T, format: Output, mut w: &mut dyn Write) -> Result<()> {
     match format {
         Output::Human => value.render_human(&mut w)?,
         Output::Json => {
@@ -102,6 +111,140 @@ where
         },
         format,
     )
+}
+
+/// Like [`print_with`], but lets the human renderer emit terminal escape
+/// sequences (for example colors). Only use this when the human output
+/// contains no data from the AppSignal API.
+pub fn print_trusted_with<T, F>(value: T, format: Output, render_human: F) -> Result<()>
+where
+    T: Serialize,
+    F: Fn(&mut dyn Write) -> io::Result<()>,
+{
+    let stdout = io::stdout();
+    let mut w = stdout.lock();
+    write_unsanitized(
+        &CustomRender {
+            value,
+            render_human,
+        },
+        format,
+        &mut w,
+    )
+}
+
+/// A writer that makes text safe to show in a terminal.
+///
+/// Data from the AppSignal API (log lines, incident messages, app names, error
+/// details) can contain terminal control sequences. Printed as-is, these can
+/// rewrite the screen, hide text, change the window title, or on some
+/// terminals trigger other behavior. This writer replaces control characters
+/// with visible escapes like `\x1b`, except for newlines and tabs. It also
+/// escapes Unicode bidirectional overrides, which can make text display in a
+/// different order than it is stored.
+pub struct SanitizingWriter<W: Write> {
+    inner: W,
+    /// Bytes of a UTF-8 character that was split across writes.
+    pending: Vec<u8>,
+}
+
+impl<W: Write> SanitizingWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            pending: Vec::new(),
+        }
+    }
+
+    fn write_sanitized_str(&mut self, text: &str) -> io::Result<()> {
+        let mut clean_start = 0;
+        for (index, ch) in text.char_indices() {
+            if let Some(escaped) = escape_terminal_char(ch) {
+                self.inner.write_all(&text.as_bytes()[clean_start..index])?;
+                self.inner.write_all(escaped.as_bytes())?;
+                clean_start = index + ch.len_utf8();
+            }
+        }
+        self.inner.write_all(&text.as_bytes()[clean_start..])
+    }
+}
+
+fn escape_terminal_char(ch: char) -> Option<String> {
+    match ch {
+        '\n' | '\t' => None,
+        '\u{0}'..='\u{1f}' | '\u{7f}' => Some(format!("\\x{:02x}", ch as u32)),
+        // C1 control characters, including the 8-bit CSI (U+009B).
+        '\u{80}'..='\u{9f}'
+        // Bidirectional formatting characters.
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}' => Some(format!("\\u{{{:x}}}", ch as u32)),
+        _ => None,
+    }
+}
+
+impl<W: Write> Write for SanitizingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut bytes = std::mem::take(&mut self.pending);
+        bytes.extend_from_slice(buf);
+
+        let mut rest = bytes.as_slice();
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    self.write_sanitized_str(text)?;
+                    rest = &[];
+                }
+                Err(error) => {
+                    let (valid, after) = rest.split_at(error.valid_up_to());
+                    // `valid_up_to` guarantees this prefix is valid UTF-8.
+                    self.write_sanitized_str(std::str::from_utf8(valid).unwrap_or_default())?;
+                    match error.error_len() {
+                        // Incomplete character at the end: wait for more bytes.
+                        None => {
+                            self.pending = after.to_vec();
+                            rest = &[];
+                        }
+                        // Invalid bytes: show them escaped rather than raw.
+                        Some(len) => {
+                            for byte in &after[..len] {
+                                write!(self.inner, "\\x{:02x}", byte)?;
+                            }
+                            rest = &after[len..];
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.pending.is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            for byte in pending {
+                write!(self.inner, "\\x{:02x}", byte)?;
+            }
+        }
+        self.inner.flush()
+    }
+}
+
+impl<W: Write> Drop for SanitizingWriter<W> {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+/// Escape terminal control characters in a string; see [`SanitizingWriter`].
+#[cfg(test)]
+pub fn sanitize_for_terminal(text: &str) -> String {
+    let mut output = Vec::new();
+    {
+        let mut writer = SanitizingWriter::new(&mut output);
+        let _ = writer.write_all(text.as_bytes());
+    }
+    String::from_utf8(output).unwrap_or_default()
 }
 
 /// Render rows as a table. Compose inside a `Render::render_human` impl.
@@ -188,7 +331,7 @@ pub fn print_error(error: &Error, format: Output) -> Result<()> {
     match format {
         Output::Human => {
             let stderr = io::stderr();
-            let mut w = stderr.lock();
+            let mut w = SanitizingWriter::new(stderr.lock());
             writeln!(w, "Error: {}", message)?;
             if let Some(details) = details {
                 writeln!(w, "caused by: {}", details)?;
@@ -252,6 +395,8 @@ pub fn detail(w: &mut dyn Write, pairs: &[(&str, &str)]) -> io::Result<()> {
 
 /// Print a status message to stderr — progress, prompts, confirmations.
 ///
+/// Terminal control characters are escaped; see [`SanitizingWriter`].
+///
 /// Routes through one macro so we can later swap in colored output or
 /// `indicatif` without touching every callsite.
 #[macro_export]
@@ -259,16 +404,20 @@ macro_rules! status {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
         let stderr = std::io::stderr();
-        let mut stderr = stderr.lock();
+        let mut stderr = $crate::output::SanitizingWriter::new(stderr.lock());
         let _ = writeln!(stderr, $($arg)*);
     }};
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{print_error, render_boxed_lines, sanitize_error_message, truncate, Output};
+    use super::{
+        print_error, render_boxed_lines, sanitize_error_message, sanitize_for_terminal, truncate,
+        write_with, Output, SanitizingWriter,
+    };
     use crate::error::CliError;
     use anyhow::{anyhow, Context};
+    use std::io::Write;
 
     #[test]
     fn render_boxed_lines_wraps_content_in_ascii_box() {
@@ -341,5 +490,91 @@ mod tests {
         let err = anyhow!("database pool poisoned: internal sentinel");
 
         assert!(sanitize_error_message(&err).contains("Something went wrong inside appsignal-cli"));
+    }
+
+    #[test]
+    fn sanitize_escapes_ansi_and_osc_sequences() {
+        assert_eq!(
+            sanitize_for_terminal("\x1b[2J\x1b]0;pwned\x07ok"),
+            "\\x1b[2J\\x1b]0;pwned\\x07ok"
+        );
+    }
+
+    #[test]
+    fn sanitize_keeps_newlines_tabs_and_unicode() {
+        assert_eq!(
+            sanitize_for_terminal("line 1\n\tcafé ☕ 日本"),
+            "line 1\n\tcafé ☕ 日本"
+        );
+    }
+
+    #[test]
+    fn sanitize_escapes_carriage_return_backspace_and_del() {
+        assert_eq!(
+            sanitize_for_terminal("safe\rfake\x08\x7f"),
+            "safe\\x0dfake\\x08\\x7f"
+        );
+    }
+
+    #[test]
+    fn sanitize_escapes_c1_controls_and_bidi_overrides() {
+        assert_eq!(
+            sanitize_for_terminal("a\u{9b}31mb\u{202e}c\u{2066}"),
+            "a\\u{9b}31mb\\u{202e}c\\u{2066}"
+        );
+    }
+
+    #[test]
+    fn sanitizing_writer_handles_characters_split_across_writes() {
+        let mut output = Vec::new();
+        {
+            let mut writer = SanitizingWriter::new(&mut output);
+            // U+009B (C1 CSI) is 0xC2 0x9B in UTF-8; é is 0xC3 0xA9.
+            writer.write_all(&[b'a', 0xC2]).unwrap();
+            writer.write_all(&[0x9B, b'b', 0xC3]).unwrap();
+            writer.write_all(&[0xA9]).unwrap();
+        }
+        assert_eq!(String::from_utf8(output).unwrap(), "a\\u{9b}bé");
+    }
+
+    #[test]
+    fn sanitizing_writer_escapes_invalid_utf8() {
+        let mut output = Vec::new();
+        {
+            let mut writer = SanitizingWriter::new(&mut output);
+            writer.write_all(&[b'a', 0xFF, 0x1B, b'b']).unwrap();
+        }
+        assert_eq!(String::from_utf8(output).unwrap(), "a\\xff\\x1bb");
+    }
+
+    #[test]
+    fn human_output_escapes_server_supplied_controls() {
+        let mut output = Vec::new();
+        write_with(
+            serde_json::json!({"message": "\x1b[31mred"}),
+            Output::Human,
+            &mut output,
+            |w| {
+                let message = "\x1b[31mred";
+                writeln!(w, "{message}")
+            },
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), "\\x1b[31mred\n");
+    }
+
+    #[test]
+    fn json_output_escapes_controls_as_json() {
+        let mut output = Vec::new();
+        write_with(
+            serde_json::json!({"message": "\x1b[31mred"}),
+            Output::Json,
+            &mut output,
+            |w| writeln!(w, "unused"),
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(!text.contains('\x1b'));
+        assert!(text.contains("\\u001b[31mred"));
     }
 }
