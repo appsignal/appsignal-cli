@@ -64,7 +64,8 @@ pub fn show(format: Output) -> Result<()> {
         suggested_commands: suggested_commands.clone(),
     };
 
-    crate::output::print_with(response, format, move |w| {
+    // The about screen uses color escapes and only shows local data.
+    crate::output::print_trusted_with(response, format, move |w| {
         write!(
             w,
             "{}",
