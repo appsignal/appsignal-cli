@@ -132,19 +132,35 @@ async fn resolve_oauth_config(
     };
 
     if let Some(authorization_endpoint) = metadata.authorization_endpoint {
+        require_secure_endpoint(&authorization_endpoint)?;
         config.authorize_url = authorization_endpoint;
     }
 
     if let Some(token_endpoint) = metadata.token_endpoint {
+        require_secure_endpoint(&token_endpoint)?;
         config.token_url = token_endpoint;
     }
 
     if let Some(registration_endpoint) = metadata.registration_endpoint {
+        require_secure_endpoint(&registration_endpoint)?;
         config.client_id =
             register_dynamic_client(&registration_endpoint, &config.redirect_uri).await?;
     }
 
     Ok(config)
+}
+
+/// OAuth endpoints from server metadata must use HTTPS, like the configured
+/// endpoint itself, so authorization codes and tokens are never sent in
+/// cleartext.
+fn require_secure_endpoint(endpoint: &str) -> Result<()> {
+    let url = url::Url::parse(endpoint).with_context(|| {
+        CliError::msg(format!(
+            "Invalid OAuth endpoint in server metadata: {}",
+            endpoint
+        ))
+    })?;
+    crate::config::require_secure_url(&url)
 }
 
 /// Generate a cryptographically random code verifier for PKCE.
@@ -757,6 +773,30 @@ mod tests {
             format!("{}/oauth/authorize", server.uri())
         );
         assert_eq!(config.token_url, format!("{}/oauth/token", server.uri()));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_oauth_config_rejects_cleartext_metadata_endpoints() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/.well-known/oauth-authorization-server",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "authorization_endpoint": format!("{}/oauth/authorize", server.uri()),
+                    "token_endpoint": "http://attacker.example/oauth/token"
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let err = resolve_oauth_config(Some(&server.uri()), None)
+            .await
+            .err()
+            .expect("cleartext token endpoint should be rejected");
+        assert!(err.to_string().contains("must use `https://`"));
     }
 
     #[tokio::test]

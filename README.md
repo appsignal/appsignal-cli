@@ -683,6 +683,10 @@ appsignal-cli project init \
   --org your-org-slug
 ```
 
+Custom endpoints must use `https://`. Plain `http://` is only accepted for
+loopback hosts (`localhost`, `*.localhost`, `127.0.0.1`, `::1`), for local
+development.
+
 `endpoint` must be the base URL, without `/graphql`. When set to a base URL like
 `https://appsignal.example.com`, the CLI uses `/graphql` for API calls and the
 base URL itself for OAuth. Values like `https://appsignal.example.com/graphql`
