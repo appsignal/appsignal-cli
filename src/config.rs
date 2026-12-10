@@ -1,11 +1,14 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::CliError;
 
 const LOCAL_CONFIG_FILE_NAME: &str = ".appsignal.toml";
+const CREDENTIALS_DIR_NAME: &str = "credentials";
 
 /// Describes how the CLI authenticates with the AppSignal API.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,7 +22,7 @@ pub enum AuthMethod {
     },
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub org: Option<String>,
     pub endpoint: Option<String>,
@@ -31,9 +34,25 @@ pub struct Config {
     /// client when unset.
     pub oauth_client_id: Option<String>,
     /// OAuth credentials for the active config.
+    ///
+    /// For the global config these are stored in the config file itself. For a
+    /// project-local config they are stored outside the project, in the file at
+    /// `credentials_path`, so tokens never end up in a project directory.
     pub oauth: Option<OAuthCredentials>,
     #[serde(skip)]
     pub(crate) active_path: Option<PathBuf>,
+    /// Where a project-local config keeps its OAuth credentials.
+    #[serde(skip)]
+    pub(crate) credentials_path: Option<PathBuf>,
+}
+
+/// OAuth credentials for a project-local config, stored in the user's config
+/// directory instead of the project.
+#[derive(Debug, Serialize, Deserialize)]
+struct ProjectCredentials {
+    /// The project config these credentials belong to. Informational only.
+    config_path: String,
+    oauth: OAuthCredentials,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -45,12 +64,22 @@ pub struct OAuthCredentials {
 }
 
 impl Config {
+    /// Returns the AppSignal config directory: ~/.config/appsignal
+    fn default_dir() -> Result<PathBuf> {
+        Ok(dirs::config_dir()
+            .context(CliError::ConfigIo)?
+            .join("appsignal"))
+    }
+
     /// Returns the default path to the config file: ~/.config/appsignal/config.toml
     fn default_path() -> Result<PathBuf> {
-        let config_dir = dirs::config_dir()
-            .context(CliError::ConfigIo)?
-            .join("appsignal");
-        Ok(config_dir.join("config.toml"))
+        Ok(Self::default_dir()?.join("config.toml"))
+    }
+
+    /// Returns the directory with credentials for project-local configs:
+    /// ~/.config/appsignal/credentials
+    fn credentials_dir() -> Result<PathBuf> {
+        Ok(Self::default_dir()?.join(CREDENTIALS_DIR_NAME))
     }
 
     /// Returns the nearest project-local config override, if one exists.
@@ -119,7 +148,7 @@ impl Config {
     /// Otherwise the CLI falls back to `~/.config/appsignal/config.toml`.
     pub fn load() -> Result<Self> {
         if let Some(local_path) = Self::local_override_path()? {
-            Self::load_local_only_at(&local_path)
+            Self::load_local_only_at(&local_path, &Self::credentials_dir()?)
         } else {
             let global_path = Self::default_path()?;
             let mut config = Self::load_from_path(&global_path)?;
@@ -135,17 +164,51 @@ impl Config {
         let contents = fs::read_to_string(path).context(CliError::ConfigIo)?;
         let mut config: Config = toml::from_str(&contents).context(CliError::ConfigIo)?;
         config.active_path = None;
+        config.credentials_path = None;
+        if config.oauth.is_some() {
+            restrict_permissions(path);
+        }
         Ok(config)
     }
 
     pub(crate) fn load_local_only() -> Result<Self> {
         let path = Self::local_override_target_path()?;
-        Self::load_local_only_at(&path)
+        Self::load_local_only_at(&path, &Self::credentials_dir()?)
     }
 
-    fn load_local_only_at(path: &Path) -> Result<Self> {
+    /// Load a project-local config and its credentials.
+    ///
+    /// Older versions stored OAuth tokens in the project file itself. Those
+    /// tokens are moved to the private credentials directory on load, and the
+    /// project file is rewritten without them.
+    fn load_local_only_at(path: &Path, credentials_dir: &Path) -> Result<Self> {
         let mut config = Self::load_from_path(path)?;
+        let credentials_path = project_credentials_path(path, credentials_dir);
         config.active_path = Some(path.to_path_buf());
+        config.credentials_path = Some(credentials_path.clone());
+
+        if config.oauth.is_some() {
+            match config.save() {
+                Ok(()) => crate::status!(
+                    "Moved OAuth credentials out of {} to {}.\n\
+                     If {} was ever committed, shared, or readable by other users, \
+                     revoke the tokens in your AppSignal account settings (OAuth Tokens) \
+                     and run `appsignal-cli auth login` again.",
+                    path.display(),
+                    credentials_path.display(),
+                    path.display()
+                ),
+                Err(_) => crate::status!(
+                    "Warning: {} contains OAuth credentials, but they could not be moved to {}. \
+                     Run `appsignal-cli auth logout` and `appsignal-cli auth login` to store them safely.",
+                    path.display(),
+                    credentials_path.display()
+                ),
+            }
+        } else {
+            config.oauth = load_project_credentials(&credentials_path)?;
+        }
+
         Ok(config)
     }
 
@@ -153,9 +216,48 @@ impl Config {
     ///
     /// Config loaded through `Config::load()` is saved back to the active
     /// project config when one exists, otherwise to the global config file.
+    /// Project configs never store OAuth tokens in the project file; those
+    /// are written to the private credentials file instead.
     pub fn save(&self) -> Result<()> {
-        let path = self.active_path.clone().unwrap_or(Self::default_path()?);
-        self.save_to(&path)
+        let path = match &self.active_path {
+            Some(path) => path.clone(),
+            None => Self::default_path()?,
+        };
+
+        match &self.credentials_path {
+            Some(credentials_path) => {
+                // Write the credentials first so a failure part-way through
+                // never drops them.
+                self.save_project_credentials(credentials_path, &path)?;
+                let project_config = Config {
+                    oauth: None,
+                    ..self.clone()
+                };
+                project_config.save_to(&path)
+            }
+            None => self.save_to(&path),
+        }
+    }
+
+    fn save_project_credentials(&self, credentials_path: &Path, config_path: &Path) -> Result<()> {
+        match &self.oauth {
+            Some(oauth) => {
+                let credentials = ProjectCredentials {
+                    config_path: config_path.display().to_string(),
+                    oauth: oauth.clone(),
+                };
+                let contents = toml::to_string_pretty(&credentials).context(CliError::ConfigIo)?;
+                if let Some(dir) = credentials_path.parent() {
+                    create_private_dir(dir)?;
+                }
+                write_private_file(credentials_path, &contents)
+            }
+            None => match fs::remove_file(credentials_path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e).context(CliError::ConfigIo),
+            },
+        }
     }
 
     /// Clear auth credentials from the active config scope.
@@ -169,14 +271,18 @@ impl Config {
         self.active_path.as_deref()
     }
 
+    /// Returns where a project-local config stores its OAuth credentials.
+    pub fn credentials_path(&self) -> Option<&Path> {
+        self.credentials_path.as_deref()
+    }
+
     /// Persist the config to a specific path.
-    pub fn save_to(&self, path: &PathBuf) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).context(CliError::ConfigIo)?;
-        }
+    ///
+    /// The file is only ever readable and writable by the current user; see
+    /// [`write_private_file`].
+    pub fn save_to(&self, path: &Path) -> Result<()> {
         let contents = toml::to_string_pretty(self).context(CliError::ConfigIo)?;
-        fs::write(path, contents).context(CliError::ConfigIo)?;
-        Ok(())
+        write_private_file(path, &contents)
     }
 
     /// Determine the authentication method to use.
@@ -248,6 +354,103 @@ impl PartialEq for Config {
             && self.oauth_client_id == other.oauth_client_id
             && self.oauth == other.oauth
     }
+}
+
+/// Returns the credentials file for a project-local config at `config_path`.
+///
+/// The file name is a hash of the project config's absolute path, so every
+/// project keeps its own credentials, as it did when they were stored in the
+/// project file.
+fn project_credentials_path(config_path: &Path, credentials_dir: &Path) -> PathBuf {
+    let absolute = config_path
+        .parent()
+        .and_then(|dir| fs::canonicalize(dir).ok())
+        .zip(config_path.file_name())
+        .map(|(dir, name)| dir.join(name))
+        .unwrap_or_else(|| config_path.to_path_buf());
+    let digest = Sha256::digest(absolute.to_string_lossy().as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{:02x}", byte)).collect();
+    credentials_dir.join(format!("project-{}.toml", hex))
+}
+
+fn load_project_credentials(path: &Path) -> Result<Option<OAuthCredentials>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    restrict_permissions(path);
+    let contents = fs::read_to_string(path).context(CliError::ConfigIo)?;
+    let credentials: ProjectCredentials = toml::from_str(&contents).context(CliError::ConfigIo)?;
+    Ok(Some(credentials.oauth))
+}
+
+/// Create a directory (and parents) that only the current user can access.
+fn create_private_dir(dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).context(CliError::ConfigIo)
+}
+
+/// Write `contents` to `path` so the file is only readable by the current user.
+///
+/// The data is written to a new temporary file in the same directory, which
+/// is created with mode 0600 before any data is written, and then renamed
+/// over `path`. The resulting file is never readable by other users, whatever
+/// the umask or the permissions of a previous file at `path`.
+///
+/// If `path` is a symlink, the file it points to is replaced, so a symlinked
+/// config (for example from a dotfiles repository) keeps working.
+fn write_private_file(path: &Path, contents: &str) -> Result<()> {
+    let target = resolve_symlink(path);
+    let dir = match target.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    fs::create_dir_all(&dir).context(CliError::ConfigIo)?;
+
+    // `tempfile` creates the file with O_EXCL and mode 0600 on Unix.
+    let mut file = tempfile::Builder::new()
+        .prefix(".appsignal-config-")
+        .suffix(".tmp")
+        .tempfile_in(&dir)
+        .context(CliError::ConfigIo)?;
+    file.write_all(contents.as_bytes())
+        .context(CliError::ConfigIo)?;
+    file.as_file().sync_all().context(CliError::ConfigIo)?;
+    file.persist(&target)
+        .map_err(|e| e.error)
+        .context(CliError::ConfigIo)?;
+    Ok(())
+}
+
+fn resolve_symlink(path: &Path) -> PathBuf {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Remove group and other permissions from an existing file that holds
+/// credentials. Files written by older versions could be world-readable.
+fn restrict_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = fs::metadata(path) {
+            let mode = metadata.permissions().mode();
+            if mode & 0o077 != 0 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn normalize_base_url(endpoint: &str) -> Result<String> {
@@ -427,7 +630,8 @@ mod tests {
         )
         .unwrap();
 
-        let config = Config::load_local_only_at(&local_path).unwrap();
+        let credentials_dir = TempDir::new().unwrap();
+        let config = Config::load_local_only_at(&local_path, credentials_dir.path()).unwrap();
 
         assert_eq!(config.org, Some("local-org".to_string()));
         assert_eq!(
@@ -447,7 +651,8 @@ mod tests {
         let local_dir = TempDir::new().unwrap();
         let local_path = local_config_path(&local_dir);
 
-        let config = Config::load_local_only_at(&local_path).unwrap();
+        let credentials_dir = TempDir::new().unwrap();
+        let config = Config::load_local_only_at(&local_path, credentials_dir.path()).unwrap();
 
         assert_eq!(config.oauth, None);
         assert_eq!(config.active_path(), Some(local_path.as_path()));
@@ -508,36 +713,296 @@ mod tests {
         );
     }
 
+    fn sample_credentials(access_token: &str) -> OAuthCredentials {
+        OAuthCredentials {
+            access_token: access_token.to_string(),
+            refresh_token: Some(format!("{}-refresh", access_token)),
+            expires_at: Some(1_700_000_000),
+        }
+    }
+
+    #[cfg(unix)]
+    fn file_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Serializes tests that change the process-wide umask.
+    #[cfg(unix)]
+    static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    fn with_umask<T>(mask: libc::mode_t, f: impl FnOnce() -> T) -> T {
+        let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: umask has no memory-safety preconditions.
+        let previous = unsafe { libc::umask(mask) };
+        let result = f();
+        unsafe { libc::umask(previous) };
+        result
+    }
+
     #[test]
     fn test_save_persists_to_local_override_when_active() {
         let local_dir = TempDir::new().unwrap();
+        let credentials_dir = TempDir::new().unwrap();
         let local_path = local_config_path(&local_dir);
 
         fs::write(&local_path, "endpoint = \"https://staging.lol\"\n").unwrap();
 
-        let mut config = Config::load_local_only_at(&local_path).unwrap();
-        config.oauth = Some(OAuthCredentials {
-            access_token: "local-access-token".to_string(),
-            refresh_token: Some("local-refresh-token".to_string()),
-            expires_at: Some(1_700_000_000),
-        });
+        let mut config = Config::load_local_only_at(&local_path, credentials_dir.path()).unwrap();
+        config.oauth = Some(sample_credentials("local-access-token"));
         config.save().unwrap();
 
-        let local_config = Config::load_from_path(&local_path).unwrap();
+        let reloaded = Config::load_local_only_at(&local_path, credentials_dir.path()).unwrap();
+        assert_eq!(
+            reloaded.oauth,
+            Some(sample_credentials("local-access-token"))
+        );
+        assert_eq!(reloaded.endpoint, Some("https://staging.lol".to_string()));
+        assert_eq!(reloaded.rest_endpoint, None);
+    }
 
-        assert_eq!(
-            local_config.oauth,
-            Some(OAuthCredentials {
-                access_token: "local-access-token".to_string(),
-                refresh_token: Some("local-refresh-token".to_string()),
-                expires_at: Some(1_700_000_000),
-            })
-        );
-        assert_eq!(
-            local_config.endpoint,
-            Some("https://staging.lol".to_string())
-        );
-        assert_eq!(local_config.rest_endpoint, None);
+    #[test]
+    fn test_project_config_never_stores_tokens_in_project_dir() {
+        let local_dir = TempDir::new().unwrap();
+        let credentials_dir = TempDir::new().unwrap();
+        let local_path = local_config_path(&local_dir);
+
+        let mut config = Config::load_local_only_at(&local_path, credentials_dir.path()).unwrap();
+        config.org = Some("project-org".to_string());
+        config.oauth = Some(sample_credentials("secret-access-token"));
+        config.save().unwrap();
+
+        let project_file = fs::read_to_string(&local_path).unwrap();
+        assert!(project_file.contains("project-org"));
+        assert!(!project_file.contains("secret-access-token"));
+        assert!(!project_file.contains("[oauth]"));
+
+        let credentials_path = config.credentials_path.clone().unwrap();
+        assert!(credentials_path.starts_with(credentials_dir.path()));
+        let credentials_file = fs::read_to_string(&credentials_path).unwrap();
+        assert!(credentials_file.contains("secret-access-token"));
+
+        #[cfg(unix)]
+        {
+            assert_eq!(file_mode(&credentials_path), 0o600);
+            assert_eq!(file_mode(&local_path), 0o600);
+        }
+    }
+
+    #[test]
+    fn test_project_credentials_are_separate_per_project() {
+        let project_a = TempDir::new().unwrap();
+        let project_b = TempDir::new().unwrap();
+        let credentials_dir = TempDir::new().unwrap();
+
+        let mut a =
+            Config::load_local_only_at(&local_config_path(&project_a), credentials_dir.path())
+                .unwrap();
+        a.oauth = Some(sample_credentials("token-a"));
+        a.save().unwrap();
+
+        let b = Config::load_local_only_at(&local_config_path(&project_b), credentials_dir.path())
+            .unwrap();
+        assert_eq!(b.oauth, None);
+        assert_ne!(a.credentials_path, b.credentials_path);
+    }
+
+    #[test]
+    fn test_legacy_project_tokens_are_moved_out_of_project_file() {
+        let local_dir = TempDir::new().unwrap();
+        let credentials_dir = TempDir::new().unwrap();
+        let local_path = local_config_path(&local_dir);
+        fs::write(
+            &local_path,
+            concat!(
+                "org = \"legacy-org\"\n",
+                "oauth_client_id = \"client-id\"\n",
+                "\n[oauth]\n",
+                "access_token = \"legacy-access\"\n",
+                "refresh_token = \"legacy-refresh\"\n",
+                "expires_at = 1700000000\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&local_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let config = Config::load_local_only_at(&local_path, credentials_dir.path()).unwrap();
+        let expected = OAuthCredentials {
+            access_token: "legacy-access".to_string(),
+            refresh_token: Some("legacy-refresh".to_string()),
+            expires_at: Some(1_700_000_000),
+        };
+        assert_eq!(config.oauth, Some(expected.clone()));
+
+        let project_file = fs::read_to_string(&local_path).unwrap();
+        assert!(!project_file.contains("legacy-access"));
+        assert!(!project_file.contains("legacy-refresh"));
+        assert!(project_file.contains("legacy-org"));
+        assert!(project_file.contains("client-id"));
+
+        let reloaded = Config::load_local_only_at(&local_path, credentials_dir.path()).unwrap();
+        assert_eq!(reloaded.oauth, Some(expected));
+
+        #[cfg(unix)]
+        {
+            assert_eq!(file_mode(&local_path), 0o600);
+            assert_eq!(
+                file_mode(config.credentials_path.as_deref().unwrap()),
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn test_project_logout_removes_credentials_file() {
+        let local_dir = TempDir::new().unwrap();
+        let credentials_dir = TempDir::new().unwrap();
+        let local_path = local_config_path(&local_dir);
+
+        let mut config = Config::load_local_only_at(&local_path, credentials_dir.path()).unwrap();
+        config.oauth_client_id = Some("client-id".to_string());
+        config.oauth = Some(sample_credentials("logout-token"));
+        config.save().unwrap();
+        let credentials_path = config.credentials_path.clone().unwrap();
+        assert!(credentials_path.exists());
+
+        config.clear_credentials();
+        config.save().unwrap();
+
+        assert!(!credentials_path.exists());
+        let reloaded = Config::load_local_only_at(&local_path, credentials_dir.path()).unwrap();
+        assert_eq!(reloaded.oauth, None);
+        assert_eq!(reloaded.oauth_client_id, None);
+    }
+
+    #[test]
+    fn test_global_logout_removes_tokens_from_file() {
+        let dir = TempDir::new().unwrap();
+        let path = config_path(&dir);
+
+        let mut config = Config {
+            org: Some("org".to_string()),
+            oauth: Some(sample_credentials("global-logout-token")),
+            active_path: Some(path.clone()),
+            ..Config::default()
+        };
+        config.save().unwrap();
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("global-logout-token"));
+
+        config.clear_credentials();
+        config.save().unwrap();
+
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(!contents.contains("global-logout-token"));
+        assert!(contents.contains("org"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_new_config_file_is_private_under_umask_022() {
+        let dir = TempDir::new().unwrap();
+        let path = config_path(&dir);
+        let config = Config {
+            oauth: Some(sample_credentials("umask-token")),
+            ..Config::default()
+        };
+
+        with_umask(0o022, || config.save_to(&path).unwrap());
+
+        assert_eq!(file_mode(&path), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_new_config_file_is_private_under_umask_000() {
+        let dir = TempDir::new().unwrap();
+        let path = config_path(&dir);
+        let config = Config {
+            oauth: Some(sample_credentials("umask-token")),
+            ..Config::default()
+        };
+
+        with_umask(0o000, || config.save_to(&path).unwrap());
+
+        assert_eq!(file_mode(&path), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_overwriting_permissive_config_makes_it_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let path = config_path(&dir);
+        fs::write(&path, "org = \"old\"\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+
+        let config = Config {
+            oauth: Some(sample_credentials("overwrite-token")),
+            ..Config::default()
+        };
+        config.save_to(&path).unwrap();
+
+        assert_eq!(file_mode(&path), 0o600);
+        assert_eq!(Config::load_from_path(&path).unwrap(), config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_loading_permissive_config_with_tokens_restricts_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let path = config_path(&dir);
+        fs::write(
+            &path,
+            "[oauth]\naccess_token = \"tok\"\nexpires_at = 1700000000\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        Config::load_from_path(&path).unwrap();
+
+        assert_eq!(file_mode(&path), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_save_through_symlink_updates_target() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("dotfiles-config.toml");
+        let link = config_path(&dir);
+        fs::write(&target, "org = \"old\"\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let config = Config {
+            org: Some("new".to_string()),
+            ..Config::default()
+        };
+        config.save_to(&link).unwrap();
+
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(Config::load_from_path(&target).unwrap(), config);
+        assert_eq!(file_mode(&target), 0o600);
+    }
+
+    #[test]
+    fn test_save_leaves_no_temporary_files() {
+        let dir = TempDir::new().unwrap();
+        let path = config_path(&dir);
+        Config::default().save_to(&path).unwrap();
+        Config::default().save_to(&path).unwrap();
+
+        let entries: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1);
     }
 
     #[test]

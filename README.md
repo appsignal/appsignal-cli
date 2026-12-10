@@ -97,7 +97,9 @@ project-local `.appsignal.toml` exists, commands run in that project use it
 automatically.
 
 `project init` does not copy your stored global OAuth credentials into
-the local file. Authenticate afterward if you want project-specific credentials.
+the project. Authenticate afterward if you want project-specific credentials.
+Project-specific OAuth tokens are never written to the project directory; see
+[Configuration](#configuration).
 
 ## Quick start
 
@@ -609,24 +611,40 @@ If you run that command inside a git checkout, the CLI creates or updates
 `.appsignal.toml` at the repository root. Outside git, it uses the current
 directory.
 
-Do not commit `.appsignal.toml` or any config file that contains OAuth tokens.
-This repository ignores `.appsignal.toml`; add the same rule to your own project
-if you use project-local credentials.
-
 Example:
 
 ```toml
 # .appsignal.toml
 org = "your-org-slug"
-
-[oauth]
-access_token = "..."
-refresh_token = "..."
-expires_at = 1742324400
 ```
 
 When a local project config is active, commands read and write only that
-`.appsignal.toml` file. Otherwise they use the global config.
+`.appsignal.toml` file, plus the project's credentials file described below.
+Otherwise they use the global config.
+
+### Credential storage
+
+OAuth tokens are only stored in your user config directory, in files that only
+your user can read (mode `0600`):
+
+- Global login: the `[oauth]` table in `~/.config/appsignal/config.toml`.
+- Project login: `~/.config/appsignal/credentials/project-<hash>.toml`, where
+  the hash identifies the project's `.appsignal.toml` path. `auth login` prints
+  the exact path. Moving or renaming the project folder means logging in again.
+
+The project's `.appsignal.toml` only holds settings like `org` and `endpoint`.
+
+Earlier versions stored project tokens in `.appsignal.toml` itself, and
+could write config files readable by other users on the machine. The CLI now
+moves tokens out of `.appsignal.toml` the first time it reads the file, and
+makes existing config files with tokens private. If a `.appsignal.toml` with
+tokens was ever committed, shared, or readable by other users, treat those
+tokens as exposed:
+
+1. Revoke them in AppSignal under your account settings, on the **OAuth
+   Tokens** page.
+2. Run `appsignal-cli auth login` again.
+3. Remove the tokens from your git history if the file was committed.
 
 Global config example:
 

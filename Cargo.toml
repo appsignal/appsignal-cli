@@ -22,8 +22,11 @@ sha2 = "0.10"
 base64 = "0.22"
 url = "2"
 tabled = "0.15"
+tempfile = "3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"
-tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
