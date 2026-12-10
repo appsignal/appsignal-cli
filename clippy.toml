@@ -4,3 +4,7 @@ disallowed-macros = [
     { path = "std::eprintln", reason = "use the status!() macro — see src/output.rs" },
     { path = "std::eprint", reason = "use the status!() macro — see src/output.rs" },
 ]
+
+disallowed-methods = [
+    { path = "reqwest::Client::new", reason = "has no timeouts; use crate::client_headers::http_client()" },
+]

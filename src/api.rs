@@ -1376,7 +1376,7 @@ impl AppSignalClient {
         rest_endpoint: Option<&str>,
     ) -> Self {
         Self {
-            http: Client::new(),
+            http: crate::client_headers::http_client(),
             auth,
             base_url: normalize_api_base_url(endpoint),
             rest_base_url: normalize_api_base_url(rest_endpoint.or(endpoint)),
@@ -1387,7 +1387,7 @@ impl AppSignalClient {
     #[cfg(test)]
     pub fn with_endpoint(access_token: &str, endpoint: &str) -> Self {
         Self {
-            http: Client::new(),
+            http: crate::client_headers::http_client(),
             auth: AuthMethod::OAuth {
                 access_token: access_token.to_string(),
                 refresh_token: None,
