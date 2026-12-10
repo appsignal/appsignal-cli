@@ -5,10 +5,19 @@ on:
     tags:
       - "v**"
 
+# This workflow only reads the repository. The changelog entry is created in
+# another repository with INTEGRATIONS_CHANGELOG_TOKEN.
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
+# Exposure: any user with push access to this repository can push a `v**` tag
+# and run this job with INTEGRATIONS_CHANGELOG_TOKEN. As of 2026-12-02 the
+# repository's only ruleset targets the `main` branch; no ruleset restricts tag
+# creation. Restrict `refs/tags/v*` to the release bot to reduce this further.
+#
+# Tag names and tagger names are controlled by whoever pushes the tag. Never
+# interpolate them with `${{ }}` inside `run:` blocks: pass them through `env:`
+# and quote every expansion, so they are always data and never shell syntax.
 jobs:
   release:
     name: "Create release"
@@ -18,32 +27,45 @@ jobs:
       CHANGELOG_CATEGORY: "Tools (API, MCP, CLI)"
       CHANGELOG_LINK: "https://github.com/appsignal/appsignal-cli/blob/main/CHANGELOG.md"
     steps:
+      - name: Validate tag name
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          # Only release tags like `v1.2.3` or `v1.2.3-beta.1` are supported.
+          # The tag name is not printed, so it cannot inject workflow commands.
+          if [[ "$REF_TYPE" != "tag" ]] ||
+            [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+            echo "::error::Unsupported release tag name. Expected vMAJOR.MINOR.PATCH[-PRERELEASE]."
+            exit 1
+          fi
+
+          echo "TAG_NAME=$REF_NAME" >> "$GITHUB_ENV"
+
       - name: Checkout repository at tag
         uses: actions/checkout@v4
         with:
           ref: "${{ github.ref }}"
-
-      - name: Get tag name
-        run: |
-          echo "TAG_NAME=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
+          persist-credentials: false
 
       - name: Get publish user from tag
         run: |
-          TAGGER_NAME="$(git for-each-ref --format='%(taggername)' "refs/tags/${{ env.TAG_NAME }}")"
+          TAGGER_NAME="$(git for-each-ref --format='%(taggername)' "refs/tags/$TAG_NAME")"
           PUBLISH_USER="$(printf '%s' "$TAGGER_NAME" | sed -n 's/^AppSignal release bot (as \(.*\))$/\1/p')"
 
-          if [ -z "$PUBLISH_USER" ]; then
-            echo "Could not determine publish user from tagger name: $TAGGER_NAME" >&2
+          # GitHub usernames: alphanumerics and single hyphens, max 39 chars.
+          if [[ ! "$PUBLISH_USER" =~ ^[A-Za-z0-9](-?[A-Za-z0-9]){0,38}$ ]]; then
+            echo "::error::Could not determine a valid publish user from the tagger name." >&2
             exit 1
           fi
 
-          echo "PUBLISH_USER=$PUBLISH_USER" >> $GITHUB_ENV
+          echo "PUBLISH_USER=$PUBLISH_USER" >> "$GITHUB_ENV"
 
       - name: Get changelog contents from tag
         run: |
           # Use sed to remove everything after "-----BEGIN PGP SIGNATURE-----" if it's present
           # and also always remove the last line of the git show output
-          git show --format=oneline --no-color --no-patch "${{ env.TAG_NAME }}" \
+          git show --format=oneline --no-color --no-patch "refs/tags/$TAG_NAME" \
           | sed '1,3d' \
           | sed '$d' \
           | sed '/-----BEGIN PGP SIGNATURE-----/,$d' \
@@ -51,22 +73,26 @@ jobs:
 
           echo "" >> CHANGELOG_TEXT.txt
 
-          TAG_NAME_FOR_LINK=$(echo "${{ env.TAG_NAME }}" | sed 's/^v//' | tr -d '.')
-          echo "View the [$PACKAGE_NAME ${{ env.TAG_NAME }} changelog]($CHANGELOG_LINK#$TAG_NAME_FOR_LINK) for more information." >> CHANGELOG_TEXT.txt
+          TAG_NAME_FOR_LINK="$(printf '%s' "$TAG_NAME" | sed 's/^v//' | tr -d '.')"
+          printf 'View the [%s %s changelog](%s#%s) for more information.\n' \
+            "$PACKAGE_NAME" "$TAG_NAME" "$CHANGELOG_LINK" "$TAG_NAME_FOR_LINK" \
+            >> CHANGELOG_TEXT.txt
 
       - name: Submit changelog entry
+        env:
+          INTEGRATIONS_CHANGELOG_TOKEN: ${{ secrets.INTEGRATIONS_CHANGELOG_TOKEN }}
         run: |
           # Prepare JSON payload using jq to ensure proper escaping
           payload=$(jq -n \
-            --arg title "$PACKAGE_NAME ${{ env.TAG_NAME }}" \
+            --arg title "$PACKAGE_NAME $TAG_NAME" \
             --arg category "$CHANGELOG_CATEGORY" \
-            --arg version "$(echo "${{ env.TAG_NAME }}" | sed 's/^v//')" \
+            --arg version "${TAG_NAME#v}" \
             --arg changelog "$(cat CHANGELOG_TEXT.txt)" \
-            --arg assignee "${{ env.PUBLISH_USER }}" \
+            --arg assignee "$PUBLISH_USER" \
             '{ref: "main", inputs: {title: $title, category: $category, version: $version, changelog: $changelog, assignee: $assignee}}')
 
           curl -X POST \
-            -H "Authorization: token ${{ secrets.INTEGRATIONS_CHANGELOG_TOKEN }}" \
+            -H "Authorization: token $INTEGRATIONS_CHANGELOG_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             --fail-with-body \
             https://api.github.com/repos/appsignal/appsignal-web/actions/workflows/create_integrations_changelog_entry.yml/dispatches \
