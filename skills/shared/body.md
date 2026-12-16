@@ -32,7 +32,7 @@ Use this skill when the user wants to inspect AppSignal data through `appsignal-
 | `appsignal-cli incidents list-notes --number <N>` | List incident notes with IDs, authors, sources, permissions, and timestamps |
 | `appsignal-cli incidents update-note --number <N> --id <ID> --content "..."` | Update one of your incident notes |
 | `appsignal-cli incidents delete-note --number <N> --id <ID>` | Delete one of your incident notes |
-| `appsignal-cli samples incident --number <N> [app options]` | List performance samples/traces for a performance incident |
+| `appsignal-cli samples incident --number <N> [app options]` | List traces for a performance or exception incident |
 | `appsignal-cli samples list --namespace <ns> --action <name> [app options]` | List performance samples/traces for a known namespace/action |
 | `appsignal-cli samples errors --digest <digest> [app options]` | List error traces for an exception digest |
 | `appsignal-cli samples show --namespace <ns> --action <name> --trace-id <id> [app options]` | Show a sample/trace span tree or span details |

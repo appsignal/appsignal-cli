@@ -720,11 +720,11 @@ enum TracesAction {
         #[arg(long)]
         page_all: bool,
     },
-    /// List performance samples/traces for an incident
+    /// List traces for a performance or exception incident
     Incident {
         #[command(flatten)]
         app: TraceAppArgs,
-        /// Performance incident number
+        /// Incident number
         #[arg(long)]
         number: i64,
         /// Restrict lookup to one action if the incident has multiple actions
